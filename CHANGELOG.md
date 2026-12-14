@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.10-rc.1
+
+- Stop pending Remote discovery and prevent late bootstrap, sidebar and toast work from restarting timers after browser plugin unload.
+
 ## 0.8.9
 
 - Accept the DSH 0.2.1-rc.5 through 0.3 compatibility window for the Typert

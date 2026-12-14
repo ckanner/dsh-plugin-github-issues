@@ -98,15 +98,24 @@ function applyPrefsPatchLocally(current: Prefs, patch: PrefsPatch): Prefs {
 }
 
 /** Read the namespace once it is published, waiting for the async mount to settle. */
-async function waitForRemote(ctx: ClientContext): Promise<RemoteApi> {
+async function waitForRemote(ctx: ClientContext, signal: AbortSignal): Promise<RemoteApi> {
   const deadline = Date.now() + REMOTE_WAIT_MS
   for (;;) {
+    signal.throwIfAborted()
     const namespace = ctx.get(REMOTE_KEY) as RemoteApi | undefined
     if (typeof namespace?.listIssues === 'function') return namespace
     if (Date.now() >= deadline) {
       throw new Error('the GitHub service is not reachable from this window; reload the window and try again')
     }
-    await new Promise<void>(resolve => { setTimeout(resolve, REMOTE_POLL_MS) })
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(done, REMOTE_POLL_MS)
+      function done(): void {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', done)
+        resolve()
+      }
+      signal.addEventListener('abort', done, { once: true })
+    })
   }
 }
 
@@ -127,24 +136,30 @@ export class GitHubStore implements PanelActions {
   private readonly listeners = new Set<() => void>()
   private readonly orgScopes = new Map<string, OrgScope>()
   private remote: RemoteApi | undefined
-  private started = false
+  private lifetime: AbortController | undefined
+  private sidebarTimer: ReturnType<typeof setTimeout> | undefined
   private readonly onWindowFocus = (): void => {
     void this.refreshLinkedCards()
   }
   private pollTimer: ReturnType<typeof setInterval> | undefined
   private toastTimer: ReturnType<typeof setTimeout> | undefined
   private listSeq = 0
+  private readonly ctx: ClientContext
+  private readonly runtime: ClientRuntime
+  private readonly mounting: Promise<string | undefined>
 
   /**
    * @param ctx - the browser plugin context.
    * @param mounting - settles when the hand-written Remote namespace is mounted.
    */
   constructor(
-    private readonly ctx: ClientContext,
-    private readonly runtime: ClientRuntime,
-    private readonly mounting: Promise<string | undefined>,
+    ctx: ClientContext,
+    runtime: ClientRuntime,
+    mounting: Promise<string | undefined>,
   ) {
-    void mounting.then(() => undefined)
+    this.ctx = ctx
+    this.runtime = runtime
+    this.mounting = mounting
   }
 
   /** Subscribe one renderer to state changes. */
@@ -158,19 +173,23 @@ export class GitHubStore implements PanelActions {
 
   /** Start loading and polling. Idempotent. */
   start(): void {
-    if (this.started) return
-    this.started = true
+    if (this.lifetime !== undefined) return
+    this.lifetime = new AbortController()
     // The composer dock's dot must follow an issue closed in another tab: refresh
     // the linked cards when the window regains focus, not only on the poll timer.
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('focus', this.onWindowFocus)
     }
-    void this.bootstrap()
+    void this.bootstrap(this.lifetime.signal)
   }
 
   /** Stop every timer this store owns. */
   stop(): void {
-    this.started = false
+    this.lifetime?.abort()
+    this.lifetime = undefined
+    this.remote = undefined
+    if (this.sidebarTimer !== undefined) clearTimeout(this.sidebarTimer)
+    this.sidebarTimer = undefined
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('focus', this.onWindowFocus)
     }
@@ -181,15 +200,17 @@ export class GitHubStore implements PanelActions {
   }
 
   /** Load prefs, auth facts, the catalog, the saved scope, and the first page. */
-  private async bootstrap(): Promise<void> {
+  private async bootstrap(signal: AbortSignal): Promise<void> {
     this.update({ loading: true, error: undefined })
     try {
       const remote = await this.api()
+      if (signal.aborted) return
       const catalogLoading = this.loadCatalog()
       const [status, prefs] = await Promise.all([
         remote.status().then(result => unwrap(result)),
         remote.loadPrefs().then(result => unwrap(result)),
       ])
+      if (signal.aborted) return
       // The panel is repository-scoped now: Projects v2 is gone, so a stale
       // project id is dropped and the organization/repository are chosen for the
       // user before the first page is requested.
@@ -202,11 +223,15 @@ export class GitHubStore implements PanelActions {
       if (prefs.projectId !== undefined) void this.savePrefs({ projectId: null })
       void this.loadLinks()
       await catalogLoading
+      if (signal.aborted) return
       await this.ensureScopeSelection()
+      if (signal.aborted) return
       await this.reloadList()
+      if (signal.aborted) return
       this.schedulePolling(status.config.pollSeconds)
       void this.hydratePinned()
     } catch (error) {
+      if (signal.aborted) return
       this.update({ loading: false, error: asPanelError(error) })
     }
   }
@@ -225,15 +250,21 @@ export class GitHubStore implements PanelActions {
 
   /** Resolve the Remote namespace, or throw the mount's own refusal. */
   private async api(): Promise<RemoteApi> {
+    const signal = this.lifetime?.signal
+    if (signal === undefined) throw new Error('GitHub panel stopped')
     if (this.remote !== undefined) return this.remote
     const refused = await this.mounting
+    signal.throwIfAborted()
     if (refused !== undefined) throw new Error(`the GitHub service could not be mounted: ${refused}`)
-    this.remote = await waitForRemote(this.ctx)
+    const remote = await waitForRemote(this.ctx, signal)
+    signal.throwIfAborted()
+    this.remote = remote
     return this.remote
   }
 
   /** Merge one snapshot patch and notify renderers. */
   private update(patch: Partial<PanelSnapshot>): void {
+    if (this.lifetime === undefined) return
     this.snapshot = { ...this.snapshot, ...patch }
     for (const listener of this.listeners) listener()
   }
@@ -241,6 +272,7 @@ export class GitHubStore implements PanelActions {
   /** Show one transient confirmation. */
   private toast(text: string): void {
     this.update({ toast: text })
+    if (this.lifetime === undefined) return
     if (this.toastTimer !== undefined) clearTimeout(this.toastTimer)
     this.toastTimer = setTimeout(() => { this.update({ toast: undefined }) }, TOAST_MS)
   }
@@ -662,7 +694,9 @@ export class GitHubStore implements PanelActions {
     this.service<{ selectPanel(id: string | null): void }>('layout')?.selectPanel(null)
     // The column names its on-screen Session from the panel selection, so let
     // that selection land before asking the page to open.
-    setTimeout(() => {
+    if (this.lifetime === undefined) return
+    if (this.sidebarTimer !== undefined) clearTimeout(this.sidebarTimer)
+    this.sidebarTimer = setTimeout(() => {
       this.service<{ openTab(kind: string): void }>('sidebarRight')?.openTab(SIDEBAR_KIND)
     }, 80)
   }
